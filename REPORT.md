@@ -101,4 +101,56 @@ Using `data/sample_200.csv`, I tested 200 active companies split evenly into two
   - Exact string matching would miss these; fuzzy token matching plus postcode comparison is needed.
 
 - **Companies that don't trade online:**
-  - Almost 20% of `Micro_Small` firms were `DORMANT`, and several `FULL` entities in `Medium_Large` were state schools (`PARK ROAD SALE PRIMARY SCHOOL`), residential management companies, or holding vehicles (`BLANTREE MIDCO LIMITED`, `BGIF IV PAM
+  - Almost 20% of `Micro_Small` firms were `DORMANT`, and several `FULL` entities in `Medium_Large` were state schools (`PARK ROAD SALE PRIMARY SCHOOL`), residential management companies, or holding vehicles (`BLANTREE MIDCO LIMITED`, `BGIF IV PAM HOLDCO LIMITED`) without commercial websites.
+
+---
+
+## Part 3: Scaling to ~4.2 Million UK Companies
+
+### 3.1 Why the PoC Script Does Not Scale
+Running the current script sequentially at ~3 seconds per company would take around **145 days** to process 4.2M companies. During the 200-company test, DuckDuckGo also started returning HTTP/2 rate-limit errors (`detected excessive load generating behavior`) around company #52, showing that direct search scraping cannot handle high volume.
+
+### 3.2 Practical Production Architecture (Async Pipeline + Lightweight LLM)
+
+To scale reliably without hitting blocks or spending unnecessarily on AI calls, the pipeline can be organized into five straightforward steps:
+
+1. **Pre-filter the Companies House CSV (~4.2M → ~2.4M companies)**
+   - Remove `DORMANT` companies, dissolved records, and residential property management shells (`SIC 98000`) before running any web searches. This cuts the workload by ~35–40% upfront.
+   
+2. **Switch to parallel requests and a Search API**
+   - Replace the sequential loop with asynchronous Python workers (`asyncio` / `aiohttp`) and query a commercial search API (SERP API) instead of scraping search engines directly. This eliminates rate-limit blocks and reduces total runtime from months to hours.
+
+3. **Keep Regex + Modulus 97 as a fast, free first filter**
+   - Before calling any AI model, scan fetched pages with the existing regex and **Modulus 97** check (`scripts/vat_utils.py`). This narrows the dataset down to only the pages that actually contain a mathematically valid 9-digit candidate.
+
+4. **Use a small LLM for Entity Resolution (only on candidate pages)**
+   - Pass the company's Companies House details (name, town, postcode) together with the extracted webpage text to a fast, low-cost LLM (such as **GPT-4o-mini** or **Gemini Flash**) to verify whether the site truly belongs to that business and which VAT number belongs to it.
+   - *Why this works well:* It directly solves the false positives seen in the PoC (such as matching a gardening blog for *Early Bloomers Ltd* or a *Rightmove* listing for property firms), while keeping costs low because the LLM only runs on pages that already passed the Modulus 97 filter.
+
+5. **Verify via HMRC Production API & run incremental updates**
+   - Validate confirmed candidates against HMRC's official **VAT (Registered) API** (using approved OAuth2 production credentials) to confirm active status and compare the registered business name and postcode.
+   - Instead of re-crawling all 4.2M companies periodically, subscribe to the **Companies House Streaming API** so the pipeline only runs on newly incorporated or updated companies.
+
+---
+
+## Part 4: Trade-Offs & Expanding Beyond the UK
+
+### 4.1 Main Trade-Offs
+- **Coverage vs. Precision:** Accepting every Modulus 97 match gave 13.5% raw candidates at 63.0% precision. Adding LLM checks and matching names/postcodes with HMRC brings precision above **95%** while keeping the 8.5% verified coverage. Trying to push coverage much higher on `Micro_Small` companies isn't worth the effort, since most of them are dormant or below the £90k VAT threshold.
+- **Scraping Rules & Privacy:** In production, we should use paid search APIs and official HMRC endpoints instead of scraping search engines directly, and always respect `robots.txt`. Company VAT numbers are public business identifiers, though personal names of sole traders still need to be handled carefully under GDPR.
+- **Cost vs. Benefit:** Paying for search API and LLM calls across all 4.2M companies would be too expensive. Filtering out inactive firms first and running the LLM only on pages that already passed the Modulus 97 check keeps costs low while still covering active VAT-registered businesses.
+
+### 4.2 Expanding to Germany (`DE` *USt-IdNr.*)
+- **What gets easier:** German law (*Impressumspflicht*, § 5 DDG) requires almost every commercial website to have an `/impressum` page with the company's legal name, trade register number, and VAT ID (`DE` + 9 digits). Because of that, finding VAT numbers on German websites is much easier and gives much higher coverage (usually 40%–65%+ on active companies).
+- **What gets harder:** Germany doesn't publish one single free CSV of all companies like UK Companies House—its *Handelsregister* is split across regional courts and bulk data is harder to get. Also, many smaller German businesses only have a local tax number (*Steuernummer*) and don't apply for an EU VAT ID (`USt-IdNr.`) unless they trade across borders, and the EU VIES checker often rate-limits German lookups.
+- **Would the current pipeline still work?** Yes, and the web part actually gets simpler. Instead of running broad `site:<domain> VAT` searches, the script can check `/impressum` and `/kontakt` directly and grab both the *Handelsregister* number (HRB/HRA) and the `DE` VAT ID from the same page to confirm the match. For verification, we would switch from HMRC to the EU VIES API (with retries and delays to handle rate limits).
+
+### 4.3 Countries Where VAT Is Barely "Discovered" at All
+- **Example — France (`FR`):** In France, a company's VAT number is calculated directly from its 9-digit **SIREN** company number (`FR` + 2 check digits + 9-digit SIREN), and the government publishes the entire SIREN database as free open data (INSEE Sirene). Similarly, in countries like **Poland** or **Romania**, the main company tax ID is already the VAT number and can be looked up directly in public registries.
+- **How this changes market priority:** Instead of picking countries only by market size, it makes sense to prioritize countries where VAT numbers can be calculated or pulled straight from open government registries. Those give fast, high-coverage results with minimal engineering effort, before spending time and money on web scraping for markets like the UK.
+
+### 4.4 Genuinely Hard Countries (Discovery vs. Verification)
+- **Examples:** Non-EU countries like **Switzerland** (`CHE-... MWST/TVA/IVA`) or **Serbia**, and EU countries with a different alphabet and less open registry data like **Greece**.
+- **What makes them hard — both sides:**
+  - **Discovery is hard** when websites aren't legally required to show a tax ID, company registries are behind paywalls or CAPTCHAs, or searches have to deal with multiple languages and alphabets (for example, Swiss websites use `MWST`, `TVA`, `IVA`, or `UID` depending on the region).
+  - **Verification is hard** outside the EU VIES system, because many non-EU countries don't offer a free bulk API to check VAT numbers or strictly limit how many lookups you can make on their public portals.
